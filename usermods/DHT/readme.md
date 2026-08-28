@@ -21,7 +21,17 @@ Copy the example `platformio_override.ini` to the root directory.  This file sho
 * `USERMOD_DHT_MEASUREMENT_INTERVAL` - the number of milliseconds between measurements, defaults to 60000 ms
 * `USERMOD_DHT_FIRST_MEASUREMENT_AT` - the number of milliseconds after boot to take first measurement, defaults to 90000 ms
 * `USERMOD_DHT_MQTT`                 - publish measurements to an MQTT broker
+* `USERMOD_DHT_RETRY_INTERVAL`       - retry interval after a prolonged sensor failure, defaults to five measurement intervals
 * `USERMOD_DHT_STATS`                - For debug, report delay stats
+
+When MQTT is enabled, the usermod publishes a retained `<deviceTopic>/dht/status`
+topic with `online` or `offline`. After ten measurement intervals without a
+successful sample, it schedules a retry instead of permanently disabling the
+sensor. Temperature and humidity values are published as fixed two-decimal
+strings on the existing `/temperature` and `/humidity` topics. It also
+publishes a combined `<deviceTopic>/dht` JSON payload with numeric
+`temperature`, numeric `humidity`, and boolean `valid` fields for controllers
+that consume structured telemetry.
 
 ## Project link
 

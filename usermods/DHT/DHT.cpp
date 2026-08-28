@@ -1,4 +1,5 @@
 #include "wled.h"
+#include <math.h>
 #if defined(USERMOD_DHT_MQTT) && defined(WLED_DISABLE_MQTT)
 #error "This user mod requires MQTT to be enabled."
 #endif
@@ -52,6 +53,13 @@
 #define USERMOD_DHT_FIRST_MEASUREMENT_AT 90000
 #endif
 
+// Retry a sensor that was marked unavailable instead of leaving the usermod
+// disabled for the rest of the boot session. The retry interval can be
+// overridden by the target build when a different service policy is needed.
+#ifndef USERMOD_DHT_RETRY_INTERVAL
+#define USERMOD_DHT_RETRY_INTERVAL (5 * USERMOD_DHT_MEASUREMENT_INTERVAL)
+#endif
+
 // from COOLDOWN_TIME in dht_nonblocking.cpp
 #define DHT_TIMEOUT_TIME  10000
 
@@ -61,12 +69,69 @@ class UsermodDHT : public Usermod {
   private:
     unsigned long nextReadTime = 0;
     unsigned long lastReadTime = 0;
-    float humidity, temperature = 0;
+    unsigned long nextRetryTime = 0;
+    float humidity = 0, temperature = 0;
     bool initializing = true;
     bool disabled = false;
+    bool hasValidReading = false;
     #ifdef USERMOD_DHT_MQTT
     char dhtMqttTopic[64];
-    size_t dhtMqttTopicLen;
+
+    void formatValue(char *buffer, size_t bufferSize, float value) {
+      if (bufferSize == 0) return;
+      if (isnan(value)) {
+        strlcpy(buffer, "nan", bufferSize);
+        return;
+      }
+
+      // Keep the wire format stable without enabling printf float support.
+      int32_t scaled = (int32_t)(value * 100.0f + (value >= 0.0f ? 0.5f : -0.5f));
+      bool negative = scaled < 0;
+      uint32_t magnitude = negative ? (uint32_t)(-(int64_t)scaled) : (uint32_t)scaled;
+      snprintf(buffer, bufferSize, "%s%lu.%02lu",
+               negative ? "-" : "",
+               (unsigned long)(magnitude / 100),
+               (unsigned long)(magnitude % 100));
+    }
+
+    void publishStatus(const char *status) {
+      if (!WLED_MQTT_CONNECTED) return;
+      char topic[sizeof(dhtMqttTopic)];
+      snprintf(topic, sizeof(topic), "%s/status", dhtMqttTopic);
+      mqtt->publish(topic, 0, true, status);
+    }
+
+    void publishReadings() {
+      if (!WLED_MQTT_CONNECTED || !hasValidReading) return;
+
+      char topic[sizeof(dhtMqttTopic)];
+      char value[16];
+
+      formatValue(value, sizeof(value), temperature);
+      snprintf(topic, sizeof(topic), "%s/temperature", dhtMqttTopic);
+      mqtt->publish(topic, 0, false, value);
+
+      formatValue(value, sizeof(value), humidity);
+      snprintf(topic, sizeof(topic), "%s/humidity", dhtMqttTopic);
+      mqtt->publish(topic, 0, false, value);
+    }
+
+    // Publish one numeric JSON message for the RK3506 client. The existing
+    // component topics remain available for compatibility, while this topic
+    // avoids making the controller correlate two independent text messages.
+    void publishJsonReading(bool valid) {
+      if (!WLED_MQTT_CONNECTED) return;
+
+      char temperatureValue[16];
+      char humidityValue[16];
+      char payload[96];
+      formatValue(temperatureValue, sizeof(temperatureValue), temperature);
+      formatValue(humidityValue, sizeof(humidityValue), humidity);
+      snprintf(payload, sizeof(payload),
+               "{\"temperature\":%s,\"humidity\":%s,\"valid\":%s}",
+               temperatureValue, humidityValue, valid ? "true" : "false");
+      mqtt->publish(dhtMqttTopic, 0, false, payload);
+    }
     #endif
     #ifdef USERMOD_DHT_STATS
     unsigned long nextResetStatsTime = 0;
@@ -83,8 +148,7 @@ class UsermodDHT : public Usermod {
       nextReadTime = millis() + USERMOD_DHT_FIRST_MEASUREMENT_AT;
       lastReadTime = millis();
       #ifdef USERMOD_DHT_MQTT
-      sprintf(dhtMqttTopic, "%s/dht", mqttDeviceTopic);
-      dhtMqttTopicLen = strlen(dhtMqttTopic);
+      snprintf(dhtMqttTopic, sizeof(dhtMqttTopic), "%s/dht", mqttDeviceTopic);
       #endif
       #ifdef USERMOD_DHT_STATS
       nextResetStatsTime = millis() + 60*60*1000;
@@ -93,7 +157,14 @@ class UsermodDHT : public Usermod {
 
     void loop() {
       if (disabled) {
-        return;
+        if (millis() < nextRetryTime) return;
+
+        // A transient wiring or sensor fault should not permanently disable
+        // the node. Retry from a clean measurement state and publish the
+        // recovered status after a successful sample.
+        disabled = false;
+        initializing = true;
+        nextReadTime = millis();
       }
       if (millis() < nextReadTime) {
         return;
@@ -120,23 +191,15 @@ class UsermodDHT : public Usermod {
         temperature = tempC * 9 / 5 + 32;
         #endif
 
+        hasValidReading = true;
+        disabled = false;
+
         #ifdef USERMOD_DHT_MQTT
-        // 10^n where n is number of decimal places to display in mqtt message. Please adjust buff size together with this constant
-        #define FLOAT_PREC 100
         if (WLED_MQTT_CONNECTED) {
-          char buff[10];
-
-          strcpy(dhtMqttTopic + dhtMqttTopicLen, "/temperature");
-          sprintf(buff, "%d.%d", (int)temperature, ((int)(temperature * FLOAT_PREC)) % FLOAT_PREC);
-          mqtt->publish(dhtMqttTopic, 0, false, buff);
-
-          sprintf(buff, "%d.%d", (int)humidity, ((int)(humidity * FLOAT_PREC)) % FLOAT_PREC);
-          strcpy(dhtMqttTopic + dhtMqttTopicLen, "/humidity");
-          mqtt->publish(dhtMqttTopic, 0, false, buff);
-
-          dhtMqttTopic[dhtMqttTopicLen] = '\0';
+          publishJsonReading(true);
+          publishReadings();
+          publishStatus("online");
         }
-        #undef FLOAT_PREC
         #endif
 
         nextReadTime = millis() + USERMOD_DHT_MEASUREMENT_INTERVAL;
@@ -168,18 +231,45 @@ class UsermodDHT : public Usermod {
 
       if (((millis() - lastReadTime) > 10*USERMOD_DHT_MEASUREMENT_INTERVAL)) {
         disabled = true;
+        nextRetryTime = millis() + USERMOD_DHT_RETRY_INTERVAL;
+        #ifdef USERMOD_DHT_MQTT
+        publishJsonReading(false);
+        publishStatus("offline");
+        #endif
       }
     }
 
-    void addToJsonInfo(JsonObject& root) {
-      if (disabled) {
-        return;
+    void onMqttConnect(bool sessionPresent) {
+      (void)sessionPresent;
+      #ifdef USERMOD_DHT_MQTT
+      if (hasValidReading && !disabled) {
+        publishJsonReading(true);
+        publishReadings();
+        publishStatus("online");
+      } else if (disabled) {
+        publishJsonReading(false);
+        publishStatus("offline");
       }
+      #endif
+    }
+
+    void addToJsonInfo(JsonObject& root) {
       JsonObject user = root["u"];
       if (user.isNull()) user = root.createNestedObject("u");
 
       JsonArray temp = user.createNestedArray("Temperature");
       JsonArray hum = user.createNestedArray("Humidity");
+      JsonArray status = user.createNestedArray("Status");
+
+      if (disabled) {
+        temp.add("offline");
+        hum.add("offline");
+        status.add("offline");
+        status.add("retry scheduled");
+        return;
+      }
+
+      status.add(initializing ? "initializing" : "online");
 
       #ifdef USERMOD_DHT_STATS
       JsonArray next = user.createNestedArray("next");

@@ -13,6 +13,24 @@
 
 static const char* sTopicFormat PROGMEM = "%.*s/%s";
 
+#ifndef MQTT_MAX_PACKET_SIZE
+#define WLED_MQTT_PAYLOAD_LIMIT 4096
+#else
+#define WLED_MQTT_PAYLOAD_LIMIT MQTT_MAX_PACKET_SIZE
+#endif
+
+// Match a complete topic base. A plain strncmp() would treat
+// "node-extra" as a child of "node", which can route commands to the wrong
+// device when several nodes share a broker.
+static bool mqttTopicMatches(const char *topic, const char *base)
+{
+  if (base[0] == '\0') return false;
+  size_t baseLen = strlen(base);
+  if (strlen(topic) < baseLen) return false;
+  return strncmp(topic, base, baseLen) == 0 &&
+         (topic[baseLen] == '\0' || topic[baseLen] == '/');
+}
+
 // parse payload for brightness, ON/OFF or toggle
 // briLast is used to remember last brightness value in case of ON/OFF or toggle
 // bri is set to 0 if payload is "0" or "OFF" or "false"
@@ -74,6 +92,16 @@ static void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProp
     return;
   }
 
+  if (total > WLED_MQTT_PAYLOAD_LIMIT) {
+    DEBUG_PRINTF_P(PSTR("MQTT payload too large: %u bytes (limit %u)\n"),
+                   (unsigned)total, (unsigned)WLED_MQTT_PAYLOAD_LIMIT);
+    if (index == 0) {
+      p_free(payloadStr);
+      payloadStr = nullptr;
+    }
+    return;
+  }
+
   if (index == 0) {                       // start (1st partial packet or the only packet)
     p_free(payloadStr);                   // release buffer if it exists
     payloadStr = static_cast<char*>(p_malloc(total+1)); // allocate new buffer
@@ -92,11 +120,11 @@ static void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProp
   DEBUG_PRINTLN(payloadStr);
 
   size_t topicPrefixLen = strlen(mqttDeviceTopic);
-  if (strncmp(topic, mqttDeviceTopic, topicPrefixLen) == 0) {
+  if (mqttTopicMatches(topic, mqttDeviceTopic)) {
     topic += topicPrefixLen;
   } else {
     topicPrefixLen = strlen(mqttGroupTopic);
-    if (strncmp(topic, mqttGroupTopic, topicPrefixLen) == 0) {
+    if (mqttTopicMatches(topic, mqttGroupTopic)) {
       topic += topicPrefixLen;
     } else {
       // Non-Wled Topic used here. Probably a usermod subscribed to this topic.
@@ -200,8 +228,11 @@ bool initMqtt()
 
   if (mqtt == nullptr) {
     void *ptr = p_malloc(sizeof(AsyncMqttClient));
+    if (ptr == nullptr) {
+      DEBUG_PRINTLN(F("MQTT client allocation failed"));
+      return false;
+    }
     mqtt = new (ptr) AsyncMqttClient(); // use placement new (into PSRAM), client will never be deleted
-    if (!mqtt) return false;
     mqtt->onMessage(onMqttMessage);
     mqtt->onConnect(onMqttConnect);
   }

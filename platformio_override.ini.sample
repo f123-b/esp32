@@ -1,0 +1,37 @@
+; ESP32-C6/RK3506 MQTT control-node build.
+; Copy this file to platformio_override.ini before building.
+; The local override is intentionally ignored so deployment credentials and
+; machine-specific settings are not committed.
+
+[platformio]
+default_envs = rk3506_c6_4MB
+
+[env:rk3506_c6_4MB]
+extends = env:esp32c6dev_4MB
+custom_usermods = DHT
+build_flags =
+  ${env:esp32c6dev_4MB.build_flags}
+  -D DATA_PINS=8
+  -D PIXEL_COUNTS=1
+  -D LED_TYPES=TYPE_WS2812_RGB
+  -D USERMOD_DHT_DHTTYPE=22
+  -D USERMOD_DHT_PIN=10
+  -D USERMOD_DHT_CELSIUS
+  -D USERMOD_DHT_MQTT
+  -D USERMOD_DHT_FIRST_MEASUREMENT_AT=5000
+  -D USERMOD_DHT_RETRY_INTERVAL=300000
+
+[env:rk3506_c6_8MB]
+extends = env:esp32c6dev_8MB
+custom_usermods = DHT
+build_flags =
+  ${env:esp32c6dev_8MB.build_flags}
+  -D DATA_PINS=8
+  -D PIXEL_COUNTS=1
+  -D LED_TYPES=TYPE_WS2812_RGB
+  -D USERMOD_DHT_DHTTYPE=22
+  -D USERMOD_DHT_PIN=10
+  -D USERMOD_DHT_CELSIUS
+  -D USERMOD_DHT_MQTT
+  -D USERMOD_DHT_FIRST_MEASUREMENT_AT=5000
+  -D USERMOD_DHT_RETRY_INTERVAL=300000

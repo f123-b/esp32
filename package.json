@@ -1,7 +1,7 @@
 {
-  "name": "wled",
+  "name": "esp32c6-rk3506-node",
   "version": "17.0.0-devV5",
-  "description": "Tools for WLED project",
+  "description": "Build and test tools for the ESP32-C6/RK3506 MQTT control-node firmware",
   "main": "tools/cdata.js",
   "directories": {
     "lib": "lib",
@@ -14,14 +14,14 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/wled/WLED.git"
+    "url": "git+https://github.com/f123-b/esp32.git"
   },
   "author": "",
   "license": "ISC",
   "bugs": {
-    "url": "https://github.com/wled/WLED/issues"
+    "url": "https://github.com/f123-b/esp32/issues"
   },
-  "homepage": "https://github.com/wled/WLED#readme",
+  "homepage": "https://github.com/f123-b/esp32#readme",
   "dependencies": {
     "clean-css": "^5.3.3",
     "html-minifier-terser": "^7.2.0",
