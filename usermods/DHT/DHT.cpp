@@ -4,7 +4,6 @@
 #error "This user mod requires MQTT to be enabled."
 #endif
 
-
 #include <dht_nonblocking.h>
 
 // USERMOD_DHT_DHTTYPE:
@@ -61,19 +60,31 @@
 #endif
 
 // from COOLDOWN_TIME in dht_nonblocking.cpp
-#define DHT_TIMEOUT_TIME  10000
+#define DHT_TIMEOUT_TIME 10000
 
 DHT_nonblocking dht_sensor(DHTPIN, DHTTYPE);
 
 class UsermodDHT : public Usermod {
   private:
-    unsigned long nextReadTime = 0;
-    unsigned long lastReadTime = 0;
-    unsigned long nextRetryTime = 0;
+    uint32_t nextReadTime = 0;
+    uint32_t lastReadTime = 0;
+    uint32_t nextRetryTime = 0;
     float humidity = 0, temperature = 0;
     bool initializing = true;
     bool disabled = false;
     bool hasValidReading = false;
+
+    // millis() wraps roughly every 49.7 days on the target. Signed-delta
+    // comparison keeps deadlines correct across that rollover as long as
+    // individual scheduling intervals remain below 2^31 ms.
+    static bool timeReached(uint32_t now, uint32_t deadline) {
+      return (int32_t)(now - deadline) >= 0;
+    }
+
+    static uint32_t timeUntil(uint32_t now, uint32_t deadline) {
+      return timeReached(now, deadline) ? 0U : (uint32_t)(deadline - now);
+    }
+
     #ifdef USERMOD_DHT_MQTT
     char dhtMqttTopic[64];
 
@@ -133,54 +144,55 @@ class UsermodDHT : public Usermod {
       mqtt->publish(dhtMqttTopic, 0, false, payload);
     }
     #endif
+
     #ifdef USERMOD_DHT_STATS
-    unsigned long nextResetStatsTime = 0;
+    uint32_t nextResetStatsTime = 0;
     uint16_t updates = 0;
     uint16_t clean_updates = 0;
     uint16_t errors = 0;
-    unsigned long maxDelay = 0;
-    unsigned long currentIteration = 0;
-    unsigned long maxIteration = 0;
+    uint32_t maxDelay = 0;
+    uint32_t currentIteration = 0;
+    uint32_t maxIteration = 0;
     #endif
 
   public:
     void setup() {
-      nextReadTime = millis() + USERMOD_DHT_FIRST_MEASUREMENT_AT;
-      lastReadTime = millis();
+      const uint32_t now = millis();
+      nextReadTime = now + USERMOD_DHT_FIRST_MEASUREMENT_AT;
+      lastReadTime = now;
       #ifdef USERMOD_DHT_MQTT
       snprintf(dhtMqttTopic, sizeof(dhtMqttTopic), "%s/dht", mqttDeviceTopic);
       #endif
       #ifdef USERMOD_DHT_STATS
-      nextResetStatsTime = millis() + 60*60*1000;
+      nextResetStatsTime = now + 60UL * 60UL * 1000UL;
       #endif
     }
 
     void loop() {
+      uint32_t now = millis();
+
       if (disabled) {
-        if (millis() < nextRetryTime) return;
+        if (!timeReached(now, nextRetryTime)) return;
 
         // A transient wiring or sensor fault should not permanently disable
         // the node. Retry from a clean measurement state and publish the
         // recovered status after a successful sample.
         disabled = false;
         initializing = true;
-        nextReadTime = millis();
-      }
-      if (millis() < nextReadTime) {
-        return;
+        nextReadTime = now;
       }
 
+      if (!timeReached(now, nextReadTime)) return;
+
       #ifdef USERMOD_DHT_STATS
-      if (millis() >= nextResetStatsTime) {
-        nextResetStatsTime += 60*60*1000;
+      if (timeReached(now, nextResetStatsTime)) {
+        nextResetStatsTime = now + 60UL * 60UL * 1000UL;
         errors = 0;
         updates = 0;
         clean_updates = 0;
       }
-      unsigned long dcalc = millis();
-      if (currentIteration == 0) {
-        currentIteration = millis();
-      }
+      uint32_t dcalc = millis();
+      if (currentIteration == 0) currentIteration = millis();
       #endif
 
       float tempC;
@@ -202,36 +214,33 @@ class UsermodDHT : public Usermod {
         }
         #endif
 
-        nextReadTime = millis() + USERMOD_DHT_MEASUREMENT_INTERVAL;
-        lastReadTime = millis();
+        now = millis();
+        nextReadTime = now + USERMOD_DHT_MEASUREMENT_INTERVAL;
+        lastReadTime = now;
         initializing = false;
 
         #ifdef USERMOD_DHT_STATS
-        unsigned long icalc = millis() - currentIteration;
-        if (icalc > maxIteration) {
-          maxIteration = icalc;
-        }
+        uint32_t icalc = millis() - currentIteration;
+        if (icalc > maxIteration) maxIteration = icalc;
         if (icalc > DHT_TIMEOUT_TIME) {
-          errors += icalc/DHT_TIMEOUT_TIME;
+          errors += icalc / DHT_TIMEOUT_TIME;
         } else {
           clean_updates += 1;
         }
         updates += 1;
         currentIteration = 0;
-
         #endif
       }
 
       #ifdef USERMOD_DHT_STATS
       dcalc = millis() - dcalc;
-      if (dcalc > maxDelay) {
-        maxDelay = dcalc;
-      }
+      if (dcalc > maxDelay) maxDelay = dcalc;
       #endif
 
-      if (((millis() - lastReadTime) > 10*USERMOD_DHT_MEASUREMENT_INTERVAL)) {
+      now = millis();
+      if ((uint32_t)(now - lastReadTime) > 10UL * USERMOD_DHT_MEASUREMENT_INTERVAL) {
         disabled = true;
-        nextRetryTime = millis() + USERMOD_DHT_RETRY_INTERVAL;
+        nextRetryTime = now + USERMOD_DHT_RETRY_INTERVAL;
         #ifdef USERMOD_DHT_MQTT
         publishJsonReading(false);
         publishStatus("offline");
@@ -270,19 +279,20 @@ class UsermodDHT : public Usermod {
       }
 
       status.add(initializing ? "initializing" : "online");
+      const uint32_t now = millis();
 
       #ifdef USERMOD_DHT_STATS
       JsonArray next = user.createNestedArray("next");
-      if (nextReadTime >= millis()) {
-        next.add((nextReadTime - millis()) / 1000);
+      if (!timeReached(now, nextReadTime)) {
+        next.add(timeUntil(now, nextReadTime) / 1000);
         next.add(" sec until read");
       } else {
-        next.add((millis() - nextReadTime) / 1000);
+        next.add((uint32_t)(now - nextReadTime) / 1000);
         next.add(" sec active reading");
       }
 
       JsonArray last = user.createNestedArray("last");
-      last.add((millis() - lastReadTime) / 60000);
+      last.add((uint32_t)(now - lastReadTime) / 60000);
       last.add(" min since read");
 
       JsonArray err = user.createNestedArray("errors");
@@ -307,11 +317,10 @@ class UsermodDHT : public Usermod {
       #endif
 
       if (initializing) {
-        // if we haven't read the sensor yet, let the user know
-        // that we are still waiting for the first measurement
-        temp.add((nextReadTime - millis()) / 1000);
+        const uint32_t secondsUntilRead = timeUntil(now, nextReadTime) / 1000;
+        temp.add(secondsUntilRead);
         temp.add(" sec until read");
-        hum.add((nextReadTime - millis()) / 1000);
+        hum.add(secondsUntilRead);
         hum.add(" sec until read");
         return;
       }
@@ -327,13 +336,10 @@ class UsermodDHT : public Usermod {
       #endif
     }
 
-    uint16_t getId()
-    {
+    uint16_t getId() {
       return USERMOD_ID_DHT;
     }
-
 };
-
 
 static UsermodDHT dht;
 REGISTER_USERMOD(dht);
