@@ -1,0 +1,29 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "app_state.c"
+        "config_store.c"
+        "wifi_manager.c"
+        "mqtt_service.c"
+        "protocol.c"
+        "dht22.c"
+        "ws2812.c"
+        "ota_service.c"
+        "health_monitor.c"
+        "console_service.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_netif
+        esp_event
+        mqtt
+        json
+        esp_driver_gpio
+        esp_driver_rmt
+        esp_https_ota
+        app_update
+        mbedtls
+        esp_timer
+        esp_system
+)

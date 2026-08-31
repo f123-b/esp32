@@ -1,0 +1,20 @@
+#pragma once
+
+#include "sdkconfig.h"
+
+#define APP_DEVICE_MODEL             "esp32c6-rk3506-node"
+#define APP_FIRMWARE_VERSION         "1.0.0"
+
+#define APP_DHT_GPIO                 CONFIG_APP_DHT_GPIO
+#define APP_WS2812_GPIO              CONFIG_APP_WS2812_GPIO
+
+#define APP_SENSOR_INTERVAL_MS       CONFIG_APP_SENSOR_INTERVAL_MS
+#define APP_SENSOR_MAX_FAILURES      CONFIG_APP_SENSOR_MAX_FAILURES
+#define APP_SENSOR_RETRY_MS          CONFIG_APP_SENSOR_RETRY_MS
+#define APP_MQTT_MAX_PAYLOAD         CONFIG_APP_MQTT_MAX_PAYLOAD
+#define APP_HEALTH_TIMEOUT_MS        CONFIG_APP_HEALTH_TIMEOUT_MS
+
+#define APP_MQTT_TOPIC_MAX           128
+#define APP_CONFIG_STR_MAX           128
+#define APP_WIFI_SSID_MAX            33
+#define APP_WIFI_PASS_MAX            65
