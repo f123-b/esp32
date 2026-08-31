@@ -46,7 +46,6 @@ static void parseMQTTBriPayload(char* payload)
   }
 }
 
-
 static void onMqttConnect(bool sessionPresent)
 {
   //(re)subscribe to required topics
@@ -80,14 +79,13 @@ static void onMqttConnect(bool sessionPresent)
   publishMqtt();
 }
 
-
 static void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties, size_t len, size_t index, size_t total) {
   static char *payloadStr;
 
   DEBUG_PRINTF_P(PSTR("MQTT msg: %s\n"), topic);
 
   // paranoia check to avoid npe if no payload
-  if (payload==nullptr) {
+  if (payload == nullptr) {
     DEBUG_PRINTLN(F("no payload -> leave"));
     return;
   }
@@ -95,27 +93,35 @@ static void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProp
   if (total > WLED_MQTT_PAYLOAD_LIMIT) {
     DEBUG_PRINTF_P(PSTR("MQTT payload too large: %u bytes (limit %u)\n"),
                    (unsigned)total, (unsigned)WLED_MQTT_PAYLOAD_LIMIT);
-    if (index == 0) {
-      p_free(payloadStr);
-      payloadStr = nullptr;
-    }
+    p_free(payloadStr);
+    payloadStr = nullptr;
+    return;
+  }
+
+  // AsyncMqttClient normally provides valid fragment metadata, but the
+  // receiver still validates index/len/total before pointer arithmetic and
+  // memcpy so malformed fragment metadata cannot write outside the buffer.
+  if (index > total || len > (total - index)) {
+    DEBUG_PRINTF_P(PSTR("MQTT invalid fragment: index=%u len=%u total=%u\n"),
+                   (unsigned)index, (unsigned)len, (unsigned)total);
+    p_free(payloadStr);
+    payloadStr = nullptr;
     return;
   }
 
   if (index == 0) {                       // start (1st partial packet or the only packet)
     p_free(payloadStr);                   // release buffer if it exists
-    payloadStr = static_cast<char*>(p_malloc(total+1)); // allocate new buffer
+    payloadStr = static_cast<char*>(p_malloc(total + 1));
   }
-  if (payloadStr == nullptr) return;      // buffer not allocated
+  if (payloadStr == nullptr) return;
 
-  // copy (partial) packet to buffer and 0-terminate it if it is last packet
   char* buff = payloadStr + index;
   memcpy(buff, payload, len);
-  if (index + len >= total) { // at end
-    payloadStr[total] = '\0'; // terminate c style string
+  if (index + len == total) {
+    payloadStr[total] = '\0';
   } else {
     DEBUG_PRINTLN(F("MQTT partial packet received."));
-    return; // process next packet
+    return;
   }
   DEBUG_PRINTLN(payloadStr);
 
@@ -135,30 +141,29 @@ static void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProp
     }
   }
 
-  //Prefix is stripped from the topic at this point
-
+  // Prefix is stripped from the topic at this point
   if (strcmp_P(topic, PSTR("/col")) == 0) {
     colorFromDecOrHexString(colPri, payloadStr);
     colorUpdated(CALL_MODE_DIRECT_CHANGE);
   } else if (strcmp_P(topic, PSTR("/api")) == 0) {
     if (requestJSONBufferLock(JSON_LOCK_MQTT)) {
-      if (payloadStr[0] == '{') { //JSON API
+      if (payloadStr[0] == '{') {
         deserializeJson(*pDoc, payloadStr);
         deserializeState(pDoc->as<JsonObject>());
-      } else { //HTTP API
-        String apireq = "win"; apireq += '&'; // reduce flash string usage
+      } else {
+        String apireq = "win";
+        apireq += '&';
         apireq += payloadStr;
         handleSet(nullptr, apireq);
       }
       releaseJSONBufferLock();
     }
   } else if (strlen(topic) != 0) {
-    // non standard topic, check with usermods
     UsermodManager::onMqttMessage(topic, payloadStr);
   } else {
-    // topmost topic (just wled/MAC)
     parseMQTTBriPayload(payloadStr);
   }
+
   p_free(payloadStr);
   payloadStr = nullptr;
 }
@@ -170,7 +175,7 @@ class bufferPrint : public Print {
   size_t _size, _offset;
   public:
 
-  bufferPrint(char* buf, size_t size) : _buf(buf), _size(size), _offset(0) {};
+  bufferPrint(char* buf, size_t size) : _buf(buf), _size(size), _offset(0) {}
 
   size_t write(const uint8_t *buffer, size_t size) {
     size = std::min(size, _size - _offset);
@@ -189,7 +194,6 @@ class bufferPrint : public Print {
 };
 }; // anonymous namespace
 
-
 void publishMqtt()
 {
   if (!WLED_MQTT_CONNECTED) return;
@@ -201,27 +205,25 @@ void publishMqtt()
 
   sprintf_P(s, PSTR("%u"), bri);
   snprintf_P(subuf, sizeof(subuf)-1, sTopicFormat, MQTT_MAX_TOPIC_LEN, mqttDeviceTopic, "g");
-  mqtt->publish(subuf, 0, retainMqttMsg, s);         // optionally retain message (#2263)
+  mqtt->publish(subuf, 0, retainMqttMsg, s);
 
   sprintf_P(s, PSTR("#%06X"), (colPri[3] << 24) | (colPri[0] << 16) | (colPri[1] << 8) | (colPri[2]));
   snprintf_P(subuf, sizeof(subuf)-1, sTopicFormat, MQTT_MAX_TOPIC_LEN, mqttDeviceTopic, "c");
-  mqtt->publish(subuf, 0, retainMqttMsg, s);         // optionally retain message (#2263)
+  mqtt->publish(subuf, 0, retainMqttMsg, s);
 
   snprintf_P(subuf, sizeof(subuf)-1, sTopicFormat, MQTT_MAX_TOPIC_LEN, mqttDeviceTopic, "status");
-  mqtt->publish(subuf, 0, true, "online");  // retain message for a LWT
+  mqtt->publish(subuf, 0, true, "online");
 
-  // TODO: use a DynamicBufferList.  Requires a list-read-capable MQTT client API.
+  // TODO: use a DynamicBufferList. Requires a list-read-capable MQTT client API.
   DynamicBuffer buf(1024);
   bufferPrint pbuf(buf.data(), buf.size());
   XML_response(pbuf);
   snprintf_P(subuf, sizeof(subuf)-1, sTopicFormat, MQTT_MAX_TOPIC_LEN, mqttDeviceTopic, "v");
-  mqtt->publish(subuf, 0, retainMqttMsg, buf.data(), pbuf.size());   // optionally retain message (#2263)
+  mqtt->publish(subuf, 0, retainMqttMsg, buf.data(), pbuf.size());
   #endif
 }
 
-
-//HA autodiscovery was removed in favor of the native integration in HA v0.102.0
-
+// HA autodiscovery was removed in favor of the native integration in HA v0.102.0
 bool initMqtt()
 {
   if (!mqttEnabled || mqttServer[0] == 0 || !WLED_CONNECTED) return false;
@@ -240,18 +242,17 @@ bool initMqtt()
 
   DEBUG_PRINTLN(F("Reconnecting MQTT"));
   IPAddress mqttIP;
-  if (mqttIP.fromString(mqttServer)) //see if server is IP or domain
-  {
+  if (mqttIP.fromString(mqttServer)) {
     mqtt->setServer(mqttIP, mqttPort);
   } else {
     #ifdef ARDUINO_ARCH_ESP32
     String mqttMDNS = mqttServer;
-    mqttMDNS.toLowerCase(); // make sure we have a lowercase hostname
+    mqttMDNS.toLowerCase();
     int pos = mqttMDNS.indexOf(F(".local"));
-    if (pos > 0) mqttMDNS.remove(pos); // remove .local domain if present (and anything following it)
-    if (strlen(cmDNS) > 0 && mqttMDNS.length() > 0 && mqttMDNS.indexOf('.') < 0) { // if mDNS is enabled and server does not have domain
+    if (pos > 0) mqttMDNS.remove(pos);
+    if (strlen(cmDNS) > 0 && mqttMDNS.length() > 0 && mqttMDNS.indexOf('.') < 0) {
       mqttIP = MDNS.queryHost(mqttMDNS.c_str());
-      if (mqttIP != IPAddress()) // if MDNS resolved the hostname
+      if (mqttIP != IPAddress())
         mqtt->setServer(mqttIP, mqttPort);
       else
         mqtt->setServer(mqttServer, mqttPort);
@@ -264,7 +265,7 @@ bool initMqtt()
 
   #ifndef USERMOD_SMARTNEST
   snprintf_P(mqttStatusTopic, sizeof(mqttStatusTopic)-1, sTopicFormat, MQTT_MAX_TOPIC_LEN, mqttDeviceTopic, "status");
-  mqtt->setWill(mqttStatusTopic, 0, true, "offline"); // LWT message
+  mqtt->setWill(mqttStatusTopic, 0, true, "offline");
   #endif
   mqtt->setKeepAlive(MQTT_KEEP_ALIVE_TIME);
   mqtt->connect();

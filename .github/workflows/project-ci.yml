@@ -1,0 +1,80 @@
+name: ESP32-C6 RK3506 Project CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'codex/**'
+    paths:
+      - 'wled00/**'
+      - 'usermods/DHT/**'
+      - 'platformio.ini'
+      - 'platformio_override.ini.sample'
+      - 'requirements.txt'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/project-ci.yml'
+  pull_request:
+    paths:
+      - 'wled00/**'
+      - 'usermods/DHT/**'
+      - 'platformio.ini'
+      - 'platformio_override.ini.sample'
+      - 'requirements.txt'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/project-ci.yml'
+  workflow_dispatch:
+
+jobs:
+  build-product-firmware:
+    name: Build ${{ matrix.environment }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        environment:
+          - rk3506_c6_4MB
+          - rk3506_c6_8MB
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+          cache: npm
+
+      - name: Install web dependencies
+        run: npm ci
+
+      - name: Build web assets
+        run: npm run build
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install PlatformIO
+        run: pip install -r requirements.txt
+
+      - name: Activate product build profile
+        run: cp platformio_override.ini.sample platformio_override.ini
+
+      - name: Build product firmware
+        run: pio run -e ${{ matrix.environment }}
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: esp32c6-${{ matrix.environment }}-${{ github.sha }}
+          if-no-files-found: warn
+          path: |
+            .pio/build/${{ matrix.environment }}/*.bin
+            .pio/build/${{ matrix.environment }}/*.elf
+            .pio/build/${{ matrix.environment }}/*.map
+            build_output/release/*.bin
