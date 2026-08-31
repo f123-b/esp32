@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
@@ -18,13 +19,23 @@
 static const char *TAG = "app";
 static device_config_t s_cfg;
 
+static void sensor_sleep_ms(uint32_t total_ms)
+{
+    while (total_ms > 0) {
+        uint32_t slice = total_ms > 1000 ? 1000 : total_ms;
+        vTaskDelay(pdMS_TO_TICKS(slice));
+        health_heartbeat(HEALTH_SENSOR);
+        total_ms -= slice;
+    }
+}
+
 static void sensor_task(void *arg)
 {
     (void)arg;
     unsigned failures = 0;
     bool offline = false;
 
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    sensor_sleep_ms(2000);
 
     for (;;) {
         health_heartbeat(HEALTH_SENSOR);
@@ -37,7 +48,7 @@ static void sensor_task(void *arg)
             app_state_set_sensor(sample.temperature_c, sample.humidity_pct, true, esp_timer_get_time());
             if (mqtt_service_is_connected()) mqtt_service_publish_telemetry();
             ESP_LOGI(TAG, "DHT22 %.2f C %.2f %%", sample.temperature_c, sample.humidity_pct);
-            vTaskDelay(pdMS_TO_TICKS(APP_SENSOR_INTERVAL_MS));
+            sensor_sleep_ms(APP_SENSOR_INTERVAL_MS);
             continue;
         }
 
@@ -50,7 +61,7 @@ static void sensor_task(void *arg)
             if (mqtt_service_is_connected()) mqtt_service_publish_telemetry();
         }
 
-        vTaskDelay(pdMS_TO_TICKS(offline ? APP_SENSOR_RETRY_MS : 2000));
+        sensor_sleep_ms(offline ? APP_SENSOR_RETRY_MS : 2000);
     }
 }
 

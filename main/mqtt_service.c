@@ -12,7 +12,6 @@
 
 #include "app_config.h"
 #include "app_state.h"
-#include "health_monitor.h"
 #include "ota_service.h"
 #include "protocol.h"
 #include "ws2812.h"
@@ -165,14 +164,15 @@ static void handle_data(esp_mqtt_event_handle_t event)
         s_rx.total = event->total_data_len;
     }
 
-    if (s_rx.total != event->total_data_len) {
+    if (s_rx.total != event->total_data_len ||
+        event->current_data_offset != s_rx.received) {
+        ESP_LOGW(TAG, "Non-contiguous MQTT fragment; dropping message");
         memset(&s_rx, 0, sizeof(s_rx));
         return;
     }
 
     memcpy(s_rx.payload + event->current_data_offset, event->data, event->data_len);
-    int end = event->current_data_offset + event->data_len;
-    if (end > s_rx.received) s_rx.received = end;
+    s_rx.received += event->data_len;
 
     if (s_rx.received == s_rx.total) {
         s_rx.payload[s_rx.total] = '\0';
@@ -216,15 +216,6 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
     }
 }
 
-static void mqtt_health_task(void *arg)
-{
-    (void)arg;
-    for (;;) {
-        health_heartbeat(HEALTH_MQTT);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
-}
-
 esp_err_t mqtt_service_start(const device_config_t *cfg)
 {
     if (!cfg || !cfg->mqtt_uri[0] || !cfg->mqtt_base_topic[0]) return ESP_ERR_INVALID_ARG;
@@ -254,10 +245,6 @@ esp_err_t mqtt_service_start(const device_config_t *cfg)
 
     ESP_ERROR_CHECK(esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event, NULL));
     ESP_ERROR_CHECK(esp_mqtt_client_start(s_client));
-
-    if (xTaskCreate(mqtt_health_task, "mqtt_health", 2048, NULL, 3, NULL) != pdPASS) {
-        return ESP_ERR_NO_MEM;
-    }
     return ESP_OK;
 }
 

@@ -44,33 +44,30 @@ static void console_task(void *arg)
         } else if (strcmp(line, "reboot") == 0) {
             esp_restart();
         } else if (strncmp(line, "set wifi ", 9) == 0) {
-            char *ssid = strtok(line + 9, " ");
-            char *pass = strtok(NULL, "");
-            if (!ssid || !pass) {
+            char ssid[APP_WIFI_SSID_MAX] = {0};
+            char password[APP_WIFI_PASS_MAX] = {0};
+            if (sscanf(line + 9, "%32s %64s", ssid, password) != 2) {
                 printf("usage: set wifi <ssid> <password>\n");
                 continue;
             }
             strlcpy(cfg.wifi_ssid, ssid, sizeof(cfg.wifi_ssid));
-            strlcpy(cfg.wifi_password, pass, sizeof(cfg.wifi_password));
-            if (config_store_save(&cfg) == ESP_OK) {
-                printf("saved; reboot to apply\n");
-            }
+            strlcpy(cfg.wifi_password, password, sizeof(cfg.wifi_password));
+            if (config_store_save(&cfg) == ESP_OK) printf("saved; reboot to apply\n");
         } else if (strncmp(line, "set mqtt ", 9) == 0) {
-            char *uri = strtok(line + 9, " ");
-            char *base = strtok(NULL, " ");
-            char *user = strtok(NULL, " ");
-            char *pass = strtok(NULL, "");
-            if (!uri || !base) {
+            char uri[APP_CONFIG_STR_MAX] = {0};
+            char base[APP_MQTT_TOPIC_MAX] = {0};
+            char user[APP_CONFIG_STR_MAX] = {0};
+            char password[APP_CONFIG_STR_MAX] = {0};
+            int fields = sscanf(line + 9, "%127s %127s %127s %127s", uri, base, user, password);
+            if (fields < 2) {
                 printf("usage: set mqtt <uri> <base_topic> [username] [password]\n");
                 continue;
             }
             strlcpy(cfg.mqtt_uri, uri, sizeof(cfg.mqtt_uri));
             strlcpy(cfg.mqtt_base_topic, base, sizeof(cfg.mqtt_base_topic));
-            strlcpy(cfg.mqtt_username, user ? user : "", sizeof(cfg.mqtt_username));
-            strlcpy(cfg.mqtt_password, pass ? pass : "", sizeof(cfg.mqtt_password));
-            if (config_store_save(&cfg) == ESP_OK) {
-                printf("saved; reboot to apply\n");
-            }
+            strlcpy(cfg.mqtt_username, fields >= 3 ? user : "", sizeof(cfg.mqtt_username));
+            strlcpy(cfg.mqtt_password, fields >= 4 ? password : "", sizeof(cfg.mqtt_password));
+            if (config_store_save(&cfg) == ESP_OK) printf("saved; reboot to apply\n");
         } else if (strcmp(line, "help") == 0 || strcmp(line, "?") == 0) {
             print_help();
         } else if (line[0]) {

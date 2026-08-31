@@ -1,6 +1,7 @@
 #include "ws2812.h"
 
 #include <stddef.h>
+#include <stdbool.h>
 #include "driver/rmt_tx.h"
 #include "esp_check.h"
 #include "esp_log.h"
