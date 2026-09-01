@@ -1,8 +1,8 @@
 # ESP32-C6 / RK3506 Edge Control Node
 
-A from-scratch ESP-IDF firmware for an ESP32-C6 edge node paired with an RK3506 host.
+A standalone ESP-IDF/FreeRTOS firmware for an ESP32-C6 edge node paired with an RK3506 host.
 
-The current codebase does **not** depend on WLED or another application firmware framework. It uses ESP-IDF/FreeRTOS as the platform SDK and implements the product architecture, device drivers, services, protocol and failure handling in this repository.
+The current application code does **not** depend on WLED or another application firmware framework. ESP-IDF/FreeRTOS provides the platform SDK and protocol stacks; this repository implements the product architecture, device-facing drivers, application protocol, state management, failure handling and OTA policy.
 
 ## Hardware
 
@@ -31,7 +31,8 @@ Broker
 | Protocol parser + command ACK/dedup       |
 | Device state (mutex protected)            |
 | DHT22 task        WS2812/RMT driver       |
-| OTA service       NVS config              |
+| OTA validation + rollback service         |
+| NVS config/result persistence             |
 | Health supervisor + Task WDT              |
 | UART provisioning console                 |
 +-------------------------------------------+
@@ -43,12 +44,14 @@ Broker
 - Wi-Fi station lifecycle with bounded reconnect backoff.
 - MQTT client with retained availability/LWT, QoS 1 commands, telemetry/state topics and reconnect resubscription.
 - Fragment-aware MQTT receive assembly with explicit payload/topic bounds.
-- JSON command protocol with `id`, execution ACK and duplicate-command rejection.
+- JSON command protocol with `id`, execution ACK and simple duplicate-command rejection.
 - DHT22 driver implemented directly from the wire timing protocol, checksum validation and range validation.
 - DHT22 retry/offline policy and stale-safe telemetry (`null` values when invalid).
 - WS2812 driver implemented with ESP32-C6 RMT symbols.
 - Mutex-protected device state shared by sensor, MQTT and control code.
-- HTTPS OTA queue using ESP-IDF OTA APIs and the certificate bundle.
+- HTTPS OTA with manifest version/size/SHA-256 validation, image descriptor validation, downgrade rejection and dual-partition boot rollback.
+- OTA boot confirmation after a local critical-task heartbeat self-test window.
+- Persistent OTA final-result reporting after reboot/reconnect.
 - NVS-backed Wi-Fi/MQTT configuration.
 - UART console for provisioning.
 - Software heartbeat supervisor plus ESP-IDF Task WDT subscription.
@@ -70,7 +73,8 @@ esp32c6/sensor
 | `<base>/availability` | 1 | yes | `online` / broker LWT `offline` |
 | `<base>/telemetry` | 1 | no | DHT22 telemetry |
 | `<base>/state` | 1 | yes | Reported device state |
-| `<base>/ack` | 1 | no | Command execution ACK |
+| `<base>/ack` | 1 | no | Command-handler ACK |
+| `<base>/ota/status` | 1 | yes | OTA lifecycle/final result |
 
 Telemetry:
 
@@ -104,19 +108,77 @@ Power:
 {"id":1002,"type":"set_power","on":false}
 ```
 
-HTTPS OTA:
+HTTPS OTA manifest:
 
 ```json
-{"id":1003,"type":"ota","url":"https://example.com/firmware.bin"}
+{
+  "id":1003,
+  "type":"ota",
+  "url":"https://example.com/esp32c6.bin",
+  "version":"1.2.0",
+  "size":758000,
+  "sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
 ```
 
-ACK:
+The `size` and `sha256` values refer to the exact application `.bin` file delivered by the URL. The image's embedded ESP-IDF app version must equal `version`, and the requested semantic version must be newer than the running image.
+
+Command ACK example:
 
 ```json
-{"id":1001,"status":"ok","detail":"ok"}
+{"id":1003,"status":"ok","detail":"ota_queued"}
 ```
 
-A repeated non-zero command `id` is not executed twice; it returns `duplicate`.
+OTA lifecycle example:
+
+```json
+{"id":1003,"status":"downloading","detail":"writing_flash","progress":40,"version":"1.2.0"}
+{"id":1003,"status":"verifying","detail":"sha256","progress":99,"version":"1.2.0"}
+{"id":1003,"status":"rebooting","detail":"image_verified","progress":100,"version":"1.2.0"}
+{"id":1003,"status":"success","detail":"boot_validated","progress":100,"version":"1.2.0"}
+```
+
+A repeated non-zero command `id` is not executed twice when it matches the last completed ID; it returns `duplicate`. This is deliberately a lightweight sequential-command safeguard, not a persistent exactly-once transaction ledger.
+
+## OTA reliability flow
+
+```text
+RK3506 manifest
+   |
+   v
+HTTPS/TLS connection
+   |
+   v
+read image descriptor -> version match/newer check
+   |
+   v
+stream to inactive OTA partition
+   |
+   v
+size check + read-back SHA-256 check
+   |
+   v
+ESP-IDF image validation / set boot partition
+   |
+   v
+persist pending command metadata -> reboot
+   |
+   v
+ESP_OTA_IMG_PENDING_VERIFY
+   |
+   v
+5 s local task-health self-test
+   |                      |
+ healthy                  failure/reset
+   |                      |
+mark app valid            bootloader rollback
+   |                      |
+   +------ final OTA status persisted/reported ------+
+```
+
+`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` is enabled. A newly booted OTA image remains pending until local critical services start and the sensor/main heartbeat channels remain fresh through the self-test window. Startup failure can explicitly request rollback; a reset before validation lets the bootloader rollback policy protect the previous image.
+
+Network reachability is not used as the final health criterion after service initialization, so an AP/broker outage does not by itself make a locally healthy firmware roll back.
 
 ## Build
 
@@ -144,13 +206,7 @@ idf.py -p <PORT> flash monitor
 
 ## Provisioning
 
-Defaults can be set with:
-
-```bash
-idf.py menuconfig
-```
-
-or from the UART console:
+Defaults can be set with `idf.py menuconfig`, or from the UART console:
 
 ```text
 set wifi <ssid> <password>
@@ -165,20 +221,21 @@ Configuration is persisted in NVS.
 
 - Wi-Fi reconnect uses bounded exponential backoff.
 - MQTT reconnect is asynchronous through ESP-MQTT.
-- MQTT fragmented input is assembled only after validating `offset + len <= total`.
+- MQTT fragmented input is assembled only after offset/length/total validation.
 - Commands use an application-level `id` and ACK.
-- Repeated command IDs are rejected as duplicates.
 - DHT22 checksum and physical range are validated.
 - After repeated sensor failures the node publishes `valid:false`.
 - Health heartbeats detect stuck critical services and force a restart.
-- Task WDT remains enabled as a second scheduler-liveness layer.
-- OTA uses two application partitions.
+- Task WDT remains enabled as a scheduler-liveness layer.
+- OTA uses two application partitions, manifest integrity checks and boot validation/rollback.
 
-## Security
+## Security boundary
 
-The firmware supports both `mqtt://` and `mqtts://`. For `mqtts://`, the ESP-IDF CA certificate bundle is attached automatically. Production deployments should use unique device credentials and broker ACLs.
+The firmware supports `mqtt://` and `mqtts://`; `mqtts://` uses the ESP-IDF CA certificate bundle. OTA commands only accept `https://` URLs and the downloaded application binary must match the supplied SHA-256 digest.
 
-OTA commands only accept `https://` URLs.
+This repository does **not** ship production signing private keys and does not automatically burn eFuses. Hardware-rooted Secure Boot, Flash Encryption and eFuse secure-version anti-rollback require a device provisioning process. ESP-IDF image validation will enforce signed-image validation when Secure Boot is configured for the deployed device.
+
+Production deployments should also use unique device credentials and broker ACLs.
 
 ## Documentation
 

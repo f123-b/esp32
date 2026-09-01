@@ -17,6 +17,9 @@
 #include "wifi_manager.h"
 #include "ws2812.h"
 
+#define OTA_BOOT_SELF_TEST_MS 5000
+#define OTA_BOOT_HEARTBEAT_MAX_AGE_MS 2000
+
 static const char *TAG = "app";
 static device_config_t s_cfg;
 
@@ -87,6 +90,30 @@ static void fail_startup(esp_err_t err, const char *reason)
     ESP_ERROR_CHECK(err);
 }
 
+static void validate_pending_ota_boot(void)
+{
+    if (!ota_service_is_pending_verify()) return;
+
+    ESP_LOGI(TAG, "OTA image pending verify; running %d ms local self-test",
+             OTA_BOOT_SELF_TEST_MS);
+    vTaskDelay(pdMS_TO_TICKS(OTA_BOOT_SELF_TEST_MS));
+
+    if (!health_monitor_all_fresh(OTA_BOOT_HEARTBEAT_MAX_AGE_MS)) {
+        ESP_LOGE(TAG, "OTA self-test failed: critical heartbeat stale/missing");
+        esp_err_t rollback_err = ota_service_rollback_running_image("critical_heartbeat_stale");
+        ESP_LOGE(TAG, "Rollback request failed: %s", esp_err_to_name(rollback_err));
+        return;
+    }
+
+    esp_err_t err = ota_service_confirm_running_image();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA boot confirmation failed: %s", esp_err_to_name(err));
+        if (ota_service_is_pending_verify()) {
+            (void)ota_service_rollback_running_image("boot_confirmation_failed");
+        }
+    }
+}
+
 void app_main(void)
 {
     const esp_app_desc_t *app = esp_app_get_description();
@@ -143,11 +170,5 @@ void app_main(void)
         ESP_LOGW(TAG, "No Wi-Fi configuration. Use UART console and reboot.");
     }
 
-    err = ota_service_confirm_running_image();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "OTA boot confirmation failed: %s", esp_err_to_name(err));
-        if (ota_service_is_pending_verify()) {
-            (void)ota_service_rollback_running_image("boot_confirmation_failed");
-        }
-    }
+    validate_pending_ota_boot();
 }
