@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 
@@ -45,7 +46,8 @@ static void sensor_task(void *arg)
         if (err == ESP_OK) {
             failures = 0;
             offline = false;
-            app_state_set_sensor(sample.temperature_c, sample.humidity_pct, true, esp_timer_get_time());
+            app_state_set_sensor(sample.temperature_c, sample.humidity_pct, true,
+                                 esp_timer_get_time());
             if (mqtt_service_is_connected()) mqtt_service_publish_telemetry();
             ESP_LOGI(TAG, "DHT22 %.2f C %.2f %%", sample.temperature_c, sample.humidity_pct);
             sensor_sleep_ms(APP_SENSOR_INTERVAL_MS);
@@ -53,7 +55,8 @@ static void sensor_task(void *arg)
         }
 
         failures++;
-        ESP_LOGW(TAG, "DHT22 read failed (%s), count=%u", esp_err_to_name(err), failures);
+        ESP_LOGW(TAG, "DHT22 read failed (%s), count=%u",
+                 esp_err_to_name(err), failures);
 
         if (failures >= APP_SENSOR_MAX_FAILURES) {
             offline = true;
@@ -74,34 +77,77 @@ static void main_heartbeat_task(void *arg)
     }
 }
 
+static void fail_startup(esp_err_t err, const char *reason)
+{
+    ESP_LOGE(TAG, "Critical startup failure (%s): %s", reason, esp_err_to_name(err));
+    if (ota_service_is_pending_verify()) {
+        esp_err_t rollback_err = ota_service_rollback_running_image(reason);
+        ESP_LOGE(TAG, "Rollback request failed: %s", esp_err_to_name(rollback_err));
+    }
+    ESP_ERROR_CHECK(err);
+}
+
 void app_main(void)
 {
-    ESP_LOGI(TAG, "%s firmware %s", APP_DEVICE_MODEL, APP_FIRMWARE_VERSION);
+    const esp_app_desc_t *app = esp_app_get_description();
+    ESP_LOGI(TAG, "%s firmware %s", APP_DEVICE_MODEL, app ? app->version : "unknown");
 
-    ESP_ERROR_CHECK(config_store_init());
-    ESP_ERROR_CHECK(config_store_load(&s_cfg));
-    ESP_ERROR_CHECK(app_state_init());
-    ESP_ERROR_CHECK(ws2812_init(APP_WS2812_GPIO));
-    ESP_ERROR_CHECK(dht22_init(APP_DHT_GPIO));
-    ESP_ERROR_CHECK(ota_service_start());
-    ESP_ERROR_CHECK(health_monitor_start());
-    ESP_ERROR_CHECK(console_service_start());
+    esp_err_t err = config_store_init();
+    if (err != ESP_OK) ESP_ERROR_CHECK(err);
+
+    err = config_store_load(&s_cfg);
+    if (err != ESP_OK) ESP_ERROR_CHECK(err);
+
+    err = app_state_init();
+    if (err != ESP_OK) ESP_ERROR_CHECK(err);
+
+    err = ota_service_start(mqtt_service_publish_ota_status);
+    if (err != ESP_OK) ESP_ERROR_CHECK(err);
+
+    err = ws2812_init(APP_WS2812_GPIO);
+    if (err != ESP_OK) fail_startup(err, "ws2812_init_failed");
+
+    err = dht22_init(APP_DHT_GPIO);
+    if (err != ESP_OK) fail_startup(err, "dht22_init_failed");
+
+    err = health_monitor_start();
+    if (err != ESP_OK) fail_startup(err, "health_monitor_start_failed");
+
+    err = console_service_start();
+    if (err != ESP_OK) fail_startup(err, "console_start_failed");
 
     if (xTaskCreate(sensor_task, "sensor_task", 4096, NULL, 3, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create sensor task");
+        fail_startup(ESP_ERR_NO_MEM, "sensor_task_create_failed");
     }
     if (xTaskCreate(main_heartbeat_task, "main_heartbeat", 2048, NULL, 2, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create main heartbeat task");
+        fail_startup(ESP_ERR_NO_MEM, "heartbeat_task_create_failed");
     }
 
     if (config_store_is_wifi_configured(&s_cfg)) {
-        esp_err_t wifi_err = wifi_manager_start(&s_cfg);
-        if (wifi_err == ESP_OK) {
-            ESP_ERROR_CHECK(mqtt_service_start(&s_cfg));
+        err = wifi_manager_start(&s_cfg);
+        if (err == ESP_OK) {
+            err = mqtt_service_start(&s_cfg);
+            if (err != ESP_OK) {
+                if (ota_service_is_pending_verify()) {
+                    fail_startup(err, "mqtt_start_failed");
+                }
+                ESP_LOGE(TAG, "MQTT start failed: %s", esp_err_to_name(err));
+            }
         } else {
-            ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(wifi_err));
+            if (ota_service_is_pending_verify()) {
+                fail_startup(err, "wifi_start_failed");
+            }
+            ESP_LOGE(TAG, "Wi-Fi start failed: %s", esp_err_to_name(err));
         }
     } else {
         ESP_LOGW(TAG, "No Wi-Fi configuration. Use UART console and reboot.");
+    }
+
+    err = ota_service_confirm_running_image();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA boot confirmation failed: %s", esp_err_to_name(err));
+        if (ota_service_is_pending_verify()) {
+            (void)ota_service_rollback_running_image("boot_confirmation_failed");
+        }
     }
 }

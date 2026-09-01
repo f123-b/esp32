@@ -1,5 +1,6 @@
 #include "protocol.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 #include "cJSON.h"
@@ -9,6 +10,24 @@ static bool get_u8(cJSON *obj, const char *name, uint8_t *out)
     cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, name);
     if (!cJSON_IsNumber(v) || v->valuedouble < 0 || v->valuedouble > 255) return false;
     *out = (uint8_t)v->valueint;
+    return true;
+}
+
+static bool valid_semver(const char *s)
+{
+    if (!s || !*s) return false;
+    unsigned long major, minor, patch;
+    char tail;
+    if (sscanf(s, "%lu.%lu.%lu%c", &major, &minor, &patch, &tail) != 3) return false;
+    return major <= UINT32_MAX && minor <= UINT32_MAX && patch <= UINT32_MAX;
+}
+
+static bool valid_sha256_hex(const char *s)
+{
+    if (!s || strlen(s) != APP_OTA_SHA256_HEX_LEN) return false;
+    for (size_t i = 0; i < APP_OTA_SHA256_HEX_LEN; ++i) {
+        if (!isxdigit((unsigned char)s[i])) return false;
+    }
     return true;
 }
 
@@ -50,10 +69,29 @@ esp_err_t protocol_parse_command(const char *json, size_t len, app_command_t *ou
     } else if (strcmp(type->valuestring, "ota") == 0) {
         out->type = APP_CMD_OTA;
         cJSON *url = cJSON_GetObjectItemCaseSensitive(root, "url");
-        if (!cJSON_IsString(url) || !url->valuestring) goto out;
-        if (strncmp(url->valuestring, "https://", 8) != 0) goto out;
-        if (strlen(url->valuestring) >= sizeof(out->data.ota.url)) goto out;
+        cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
+        cJSON *sha256 = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+        cJSON *size_item = cJSON_GetObjectItemCaseSensitive(root, "size");
+
+        if (!cJSON_IsString(url) || !url->valuestring ||
+            strncmp(url->valuestring, "https://", 8) != 0 ||
+            strlen(url->valuestring) >= sizeof(out->data.ota.url)) {
+            goto out;
+        }
+        if (!cJSON_IsString(version) || !valid_semver(version->valuestring) ||
+            strlen(version->valuestring) >= sizeof(out->data.ota.version)) {
+            goto out;
+        }
+        if (!cJSON_IsString(sha256) || !valid_sha256_hex(sha256->valuestring)) goto out;
+        if (!cJSON_IsNumber(size_item) || size_item->valuedouble <= 0 ||
+            size_item->valuedouble > UINT32_MAX) {
+            goto out;
+        }
+
         strlcpy(out->data.ota.url, url->valuestring, sizeof(out->data.ota.url));
+        strlcpy(out->data.ota.version, version->valuestring, sizeof(out->data.ota.version));
+        strlcpy(out->data.ota.sha256, sha256->valuestring, sizeof(out->data.ota.sha256));
+        out->data.ota.size = (uint32_t)size_item->valuedouble;
     } else {
         goto out;
     }
@@ -107,4 +145,33 @@ esp_err_t protocol_make_telemetry(char *buf, size_t size, const app_state_snapsh
             (unsigned long long)age_ms);
     }
     return (n < 0 || (size_t)n >= size) ? ESP_ERR_INVALID_SIZE : ESP_OK;
+}
+
+esp_err_t protocol_make_ota_status(char *buf, size_t size, uint32_t id,
+                                   const char *status, const char *detail,
+                                   int progress, const char *version)
+{
+    if (!buf || size == 0 || !status) return ESP_ERR_INVALID_ARG;
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return ESP_ERR_NO_MEM;
+
+    cJSON_AddNumberToObject(root, "id", id);
+    cJSON_AddStringToObject(root, "status", status);
+    cJSON_AddStringToObject(root, "detail", detail ? detail : "");
+    if (progress >= 0) cJSON_AddNumberToObject(root, "progress", progress);
+    if (version && version[0]) cJSON_AddStringToObject(root, "version", version);
+
+    char *json = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!json) return ESP_ERR_NO_MEM;
+
+    size_t n = strlen(json);
+    if (n >= size) {
+        cJSON_free(json);
+        return ESP_ERR_INVALID_SIZE;
+    }
+    memcpy(buf, json, n + 1);
+    cJSON_free(json);
+    return ESP_OK;
 }

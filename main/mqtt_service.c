@@ -2,8 +2,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "mqtt_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -69,8 +67,33 @@ esp_err_t mqtt_service_publish_telemetry(void)
     app_state_snapshot_t s;
     char json[256];
     app_state_get_snapshot(&s);
-    ESP_RETURN_ON_ERROR(protocol_make_telemetry(json, sizeof(json), &s, esp_timer_get_time()), TAG, "telemetry json");
+    ESP_RETURN_ON_ERROR(protocol_make_telemetry(json, sizeof(json), &s, esp_timer_get_time()),
+                        TAG, "telemetry json");
     return publish("telemetry", json, 1, 0) >= 0 ? ESP_OK : ESP_FAIL;
+}
+
+esp_err_t mqtt_service_publish_ota_status(uint32_t command_id,
+                                          const char *status,
+                                          const char *detail,
+                                          int progress,
+                                          const char *version)
+{
+    char json[320];
+    ESP_RETURN_ON_ERROR(protocol_make_ota_status(json, sizeof(json), command_id,
+                                                 status, detail, progress, version),
+                        TAG, "ota status json");
+    return publish("ota/status", json, 1, 1) >= 0 ? ESP_OK : ESP_FAIL;
+}
+
+static void publish_persisted_ota_result(void)
+{
+    ota_boot_result_t result;
+    if (!ota_service_get_boot_result(&result) || !result.available) return;
+
+    if (mqtt_service_publish_ota_status(result.command_id, result.status, result.detail,
+                                        result.progress, result.version) == ESP_OK) {
+        (void)ota_service_clear_boot_result();
+    }
 }
 
 static void execute_command(const app_command_t *cmd)
@@ -103,10 +126,19 @@ static void execute_command(const app_command_t *cmd)
             break;
         }
 
-        case APP_CMD_OTA:
-            err = ota_service_request(cmd->data.ota.url, cmd->id);
-            detail = err == ESP_OK ? "ota_queued" : "ota_queue_failed";
+        case APP_CMD_OTA: {
+            ota_request_params_t params = {0};
+            strlcpy(params.url, cmd->data.ota.url, sizeof(params.url));
+            strlcpy(params.version, cmd->data.ota.version, sizeof(params.version));
+            strlcpy(params.sha256, cmd->data.ota.sha256, sizeof(params.sha256));
+            params.size = cmd->data.ota.size;
+            err = ota_service_request(&params, cmd->id);
+            detail = err == ESP_OK ? "ota_queued" :
+                     err == ESP_ERR_INVALID_VERSION ? "ota_version_rejected" :
+                     err == ESP_ERR_INVALID_SIZE ? "ota_size_rejected" :
+                     "ota_queue_failed";
             break;
+        }
 
         default:
             err = ESP_ERR_NOT_SUPPORTED;
@@ -197,6 +229,7 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
             publish("availability", "online", 1, 1);
             mqtt_service_publish_state();
             mqtt_service_publish_telemetry();
+            publish_persisted_ota_result();
             ESP_LOGI(TAG, "MQTT connected");
             break;
         }
@@ -243,9 +276,9 @@ esp_err_t mqtt_service_start(const device_config_t *cfg)
     s_client = esp_mqtt_client_init(&mqtt_cfg);
     if (!s_client) return ESP_ERR_NO_MEM;
 
-    ESP_ERROR_CHECK(esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event, NULL));
-    ESP_ERROR_CHECK(esp_mqtt_client_start(s_client));
-    return ESP_OK;
+    esp_err_t err = esp_mqtt_client_register_event(s_client, ESP_EVENT_ANY_ID, mqtt_event, NULL);
+    if (err != ESP_OK) return err;
+    return esp_mqtt_client_start(s_client);
 }
 
 bool mqtt_service_is_connected(void)

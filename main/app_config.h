@@ -3,7 +3,7 @@
 #include "sdkconfig.h"
 
 #define APP_DEVICE_MODEL             "esp32c6-rk3506-node"
-#define APP_FIRMWARE_VERSION         "1.0.0"
+#define APP_FIRMWARE_VERSION         "1.1.0"
 
 #define APP_DHT_GPIO                 CONFIG_APP_DHT_GPIO
 #define APP_WS2812_GPIO              CONFIG_APP_WS2812_GPIO
